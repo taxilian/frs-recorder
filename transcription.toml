@@ -1,0 +1,9 @@
+# Runs locally using whisper.cpp. No network access is needed after setup.
+recorder_config = "config.toml"
+binary = "/home/richard/whisper.cpp/build/bin/whisper-cli"
+model = "models/ggml-base.en.bin"
+language = "en"
+threads = 2
+poll_seconds = 3
+retry_seconds = 60
+timeout_seconds = 1800

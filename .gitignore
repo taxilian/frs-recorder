@@ -1,0 +1,55 @@
+# Captured audio, transcripts, runtime state, and downloaded models.
+/data/
+/models/
+*.mp3
+*.wav
+*.flac
+*.ogg
+*.m4a
+*.iq
+*.cf32
+*.bin
+
+# Python environments, bytecode, packaging, and test/tool output.
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+*.egg-info/
+/build/
+/dist/
+
+# Private overrides and credentials; safe example environment files are allowed.
+.env
+.env.*
+!.env.example
+*.local.toml
+
+# Runtime leftovers outside the normal data directory.
+.frs-recorder/
+.frs-transcriber/
+*.log
+*.pid
+recorder.lock
+transcriber.lock
+*.tmp
+*.download
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+
+# Editor and operating-system files.
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
