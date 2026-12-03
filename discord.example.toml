@@ -1,0 +1,14 @@
+# Example only. Copy to discord.toml; keep server/thread/role configuration private.
+recorder_config = "config.toml"
+token_env = "DISCORD_BOT_TOKEN"
+token_file = ".discord-token"
+poll_seconds = 3
+retry_seconds = 30
+uncertain_wait_seconds = 10
+communications_role_id = ""
+upload_audio = true
+post_audio_immediately = true
+audio_max_bytes = 10000000
+
+# Configure destinations through /rftranscribe-link or add private fallback routes.
+[routes]

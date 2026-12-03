@@ -1,0 +1,2 @@
+# Unified diffs include single-space context lines for blank source lines.
+*.patch -whitespace

@@ -9,13 +9,13 @@ from pathlib import Path
 import re
 import shutil
 import signal
-import subprocess
 import tempfile
 import threading
 import time
 import tomllib
 
 import recorder
+from process_utils import run_command
 
 
 LOG = logging.getLogger("frs-transcriber")
@@ -34,9 +34,13 @@ def load_config(path):
         "poll_seconds": 3,
         "retry_seconds": 60,
         "timeout_seconds": 1800,
+        "prompt": "",
     }
     recorder.only_keys(raw, defaults.keys(), "transcription")
     config = {**defaults, **raw}
+    if not isinstance(config["prompt"], str) or len(config["prompt"]) > 1000:
+        raise ValueError("prompt must be a short string (at most 1000 characters)")
+    config["prompt"] = " ".join(config["prompt"].split())
     for key in ("recorder_config", "binary", "model"):
         value = config[key]
         if not isinstance(value, str) or not value:
@@ -59,36 +63,6 @@ def load_config(path):
     config["minimum_free_mb"] = radio["recording"]["minimum_free_mb"]
     config["work_directory"] = config["directory"].parent / ".frs-transcriber"
     return config
-
-
-def run_command(command, stop, timeout):
-    child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    deadline = time.monotonic() + timeout
-    try:
-        while True:
-            if stop.is_set():
-                raise InterruptedError("Transcription service stopping")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError(f"Command timed out: {command[0]}")
-            try:
-                _, stderr = child.communicate(timeout=min(0.5, remaining))
-            except subprocess.TimeoutExpired:
-                continue
-            if child.returncode:
-                raise RuntimeError(
-                    f"{Path(command[0]).name} exited {child.returncode}: "
-                    f"{stderr.decode(errors='replace')[-2000:]}"
-                )
-            return
-    finally:
-        if child.poll() is None:
-            child.terminate()
-            try:
-                child.communicate(timeout=5)
-            except subprocess.TimeoutExpired:
-                child.kill()
-                child.communicate()
 
 
 def write_transcript(destination, text):
@@ -117,7 +91,7 @@ def transcribe_file(source, config, stop):
         wav = work / "audio.wav"
         output = work / "transcript"
         run_command(
-            ["/usr/bin/ffmpeg", "-nostdin", "-v", "error", "-i", str(source),
+            ["/usr/bin/ffmpeg", "-nostdin", "-v", "error", "-f", "mp3", "-i", str(source),
              "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", str(wav)],
             stop, min(config["timeout_seconds"], 120),
         )
@@ -125,11 +99,13 @@ def transcribe_file(source, config, stop):
             [str(config["binary"]), "--model", str(config["model"]),
              "--file", str(wav), "--threads", str(config["threads"]),
              "--language", config["language"], "--no-gpu", "--no-fallback",
-             "--suppress-nst", "--output-txt", "--output-file", str(output),
-             "--no-prints"],
+              "--suppress-nst", "--output-txt", "--output-file", str(output),
+              "--no-prints", *(["--prompt", config["prompt"]] if config.get("prompt") else [])],
             stop, config["timeout_seconds"],
         )
-        text = output.with_suffix(".txt").read_text(encoding="utf-8").strip()
+        # whisper.cpp writes one line per decoding segment, not per audible pause
+        # or paragraph. Do not expose those arbitrary boundaries as formatting.
+        text = " ".join(output.with_suffix(".txt").read_text(encoding="utf-8").split())
         after = source.stat()
         if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
             raise RuntimeError(f"Audio changed while being transcribed: {source}")

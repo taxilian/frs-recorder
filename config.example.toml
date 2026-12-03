@@ -1,0 +1,15 @@
+# Example only. Copy to config.toml and choose your own receiver/channels.
+[receiver]
+serial = "00000001"
+binary = "bin/rtl_airband"
+
+[recording]
+directory = "data/recordings"
+
+[voice]
+enabled = false
+
+[[channels]]
+number = 15
+# Optional CTCSS gate; choose the frequency for your own radio tone code.
+# ctcss_hz = 131.8

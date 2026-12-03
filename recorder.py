@@ -5,6 +5,7 @@ import argparse
 from datetime import datetime, timezone
 import errno
 import fcntl
+import hashlib
 from itertools import chain
 import json
 import logging
@@ -19,12 +20,21 @@ import tempfile
 import threading
 import time
 import tomllib
+import voice_gate
+import talkabout
 
 
 FREQUENCIES = {
     **{n: 462562500 + (n - 1) * 25000 for n in range(1, 8)},
     **{n: 462550000 + (n - 15) * 25000 for n in range(15, 23)},
 }
+CTCSS_TONES = (
+    67.0, 69.3, 71.9, 74.4, 77.0, 79.7, 82.5, 85.4, 88.5, 91.5,
+    94.8, 97.4, 100.0, 103.5, 107.2, 110.9, 114.8, 118.8, 123.0, 127.3,
+    131.8, 136.5, 141.3, 146.2, 150.0, 151.4, 156.7, 159.8, 162.2, 165.5,
+    167.9, 171.3, 173.8, 177.3, 179.9, 183.5, 186.2, 189.9, 192.8, 196.6,
+    199.5, 203.5, 206.5, 210.7, 218.1, 225.7, 229.1, 233.6, 241.8, 250.3, 254.1,
+)
 NAME = re.compile(
     r"FRS(\d{2})_(\d+)Hz_(\d{8}_\d{6})(?:_(\d{8}_\d{6}))?\.mp3"
 )
@@ -53,10 +63,14 @@ def number(value, name, minimum, maximum, integer=False):
 
 
 def validate_config(raw, base):
-    only_keys(raw, {"receiver", "recording", "channels"}, "config")
+    only_keys(raw, {"receiver", "recording", "channels", "voice"}, "config")
     receiver = raw.get("receiver", {})
-    only_keys(receiver, {"serial", "gain_db", "correction_ppm"}, "receiver")
+    only_keys(receiver, {"serial", "gain_db", "correction_ppm", "binary"}, "receiver")
     receiver = dict(receiver)
+    binary = receiver.setdefault("binary", "bin/rtl_airband")
+    if not isinstance(binary, str) or not binary:
+        raise ValueError("receiver.binary must be a nonempty path")
+    receiver["binary"] = (base / binary).resolve()
     serial = receiver.setdefault("serial", "00000001")
     if not isinstance(serial, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", serial):
         raise ValueError("receiver.serial must contain only letters, digits, _ or -")
@@ -94,7 +108,7 @@ def validate_config(raw, base):
     seen = set()
     checked = []
     for channel in channels:
-        only_keys(channel, {"number", "squelch_dbfs", "squelch_snr_db"}, "channel")
+        only_keys(channel, {"number", "squelch_dbfs", "squelch_snr_db", "ctcss_hz"}, "channel")
         channel = dict(channel)
         n = channel.get("number")
         if type(n) is not int or n not in FREQUENCIES:
@@ -102,6 +116,11 @@ def validate_config(raw, base):
         if n in seen:
             raise ValueError(f"Channel {n} is selected twice")
         seen.add(n)
+        if "ctcss_hz" in channel:
+            tone = number(channel["ctcss_hz"], "ctcss_hz", 67, 254.1)
+            if tone not in CTCSS_TONES:
+                raise ValueError("ctcss_hz must be a standard CTCSS frequency in Hz, not a privacy-code number")
+            channel["ctcss_hz"] = float(tone)
         if "squelch_dbfs" in channel and "squelch_snr_db" in channel:
             raise ValueError(f"Channel {n}: choose either absolute or SNR squelch, not both")
         if "squelch_dbfs" in channel:
@@ -109,7 +128,19 @@ def validate_config(raw, base):
         else:
             number(channel.setdefault("squelch_snr_db", 10.0), "squelch_snr_db", 0.1, 60)
         checked.append(channel)
-    return {"receiver": receiver, "recording": recording, "channels": checked}
+    voice = raw.get("voice", {})
+    only_keys(voice, voice_gate.DEFAULTS.keys(), "voice")
+    voice = {**voice_gate.DEFAULTS, **voice}
+    if type(voice["enabled"]) is not bool:
+        raise ValueError("voice.enabled must be true or false")
+    for key in ("binary", "model"):
+        if not isinstance(voice[key], str) or not voice[key]:
+            raise ValueError(f"voice.{key} must be a nonempty path")
+        voice[key] = (base / voice[key]).resolve()
+    number(voice["threshold"], "voice.threshold", 0.05, 0.99)
+    number(voice["min_speech_seconds"], "voice.min_speech_seconds", 0.05, 86400)
+    number(voice["min_speech_fraction"], "voice.min_speech_fraction", 0, 1)
+    return {"receiver": receiver, "recording": recording, "channels": checked, "voice": voice}
 
 
 def load_config(path):
@@ -150,6 +181,7 @@ def render_config(config):
         else:
             squelch = f"squelch_snr_threshold = {float(channel['squelch_snr_db'])};"
         directory = work_directory(config) / "incoming" / f"FRS{n:02d}"
+        ctcss = f"      ctcss = {channel['ctcss_hz']};\n" if "ctcss_hz" in channel else ""
         blocks.append(
             "    {\n"
             f"      freq = {frequency / 1e6:.6f};\n"
@@ -157,8 +189,10 @@ def render_config(config):
             '      modulation = "nfm";\n'
             "      bandwidth = 12500;\n"
             f"      {squelch}\n"
+            f"{ctcss}"
             "      outputs: ({\n"
             '        type = "file";\n'
+            "        ctcss_metadata = true;\n"
             f"        directory = {json.dumps(str(directory))};\n"
             f'        filename_template = "FRS{n:02d}_{frequency}Hz";\n'
             "        continuous = false;\n"
@@ -198,12 +232,71 @@ def destination_path(root, source):
     )
 
 
-def publish_file(source, destination):
+def recording_metadata(source, config):
+    channel, frequency, start, part = NAME.fullmatch(source.name).groups()
+    start = datetime.strptime(start, "%Y%m%d_%H%M%S").replace(tzinfo=timezone.utc)
+    part = datetime.strptime(part, "%Y%m%d_%H%M%S").replace(tzinfo=timezone.utc) if part else start
+    native = Path(str(source) + ".json")
+    if native.exists():
+        metadata = json.loads(native.read_text())
+        if not isinstance(metadata, dict) or not isinstance(metadata.get("ctcss"), dict):
+            raise ValueError(f"Invalid CTCSS metadata: {native}")
+    else:
+        metadata = {"ctcss": {"status": "undetermined", "tone_hz": None,
+                              "tones_hz": [], "reason": "legacy_recording_or_missing_detector_metadata"}}
+    stat = source.stat()
+    metadata.update({
+        "schema_version": 1,
+        "recording_id": hashlib.sha256(
+            f"{source.name}:{stat.st_size}:{stat.st_mtime_ns}".encode()
+        ).hexdigest(),
+        "channel": int(channel), "frequency_hz": int(frequency),
+        "started_at": start.isoformat(), "part_started_at": part.isoformat(),
+        "local_part_started_at": part.astimezone().isoformat(),
+    })
+    settings = next((c for c in config["channels"] if c["number"] == int(channel)), {})
+    metadata["ctcss"]["required_hz"] = settings.get("ctcss_hz")
+    metadata["ctcss"]["talkabout_code"] = talkabout.detected_code(metadata["ctcss"])
+    return metadata
+
+
+def write_metadata(path, metadata):
+    with tempfile.NamedTemporaryFile(
+        mode="w", prefix=".metadata-", suffix=".tmp", dir=path.parent, encoding="utf-8"
+    ) as temporary:
+        os.fchmod(temporary.fileno(), 0o640)
+        json.dump(metadata, temporary, indent=2)
+        temporary.write("\n")
+        temporary.flush()
+        os.fsync(temporary.fileno())
+        os.link(temporary.name, path)
+
+
+def publish_file(source, destination, metadata):
     destination.parent.mkdir(parents=True, exist_ok=True)
     base = destination
     suffix = 1
     while True:
+        sidecar = destination.with_suffix(".json")
+        audio_exists = destination.exists()
+        same_audio = audio_exists and os.path.samefile(source, destination)
+        metadata_matches = False
+        if sidecar.exists():
+            try:
+                existing = json.loads(sidecar.read_text())
+                metadata_matches = isinstance(existing, dict) and existing.get("recording_id") == metadata["recording_id"]
+            except (ValueError, OSError):
+                pass
+        if ((audio_exists and not same_audio) or
+                (sidecar.exists() and not metadata_matches) or
+                (destination.with_suffix(".txt").exists() and not same_audio)):
+            suffix += 1
+            destination = base.with_name(f"{base.stem}-dup{suffix:02d}.mp3")
+            continue
         try:
+            # Publish metadata first so audio-file watchers can immediately read it.
+            if not metadata_matches:
+                write_metadata(sidecar, metadata)
             # A hard link exposes all audio at once, without overwriting an existing
             # file. It also makes a restart after publication but before unlink safe.
             try:
@@ -217,20 +310,29 @@ def publish_file(source, destination):
                     shutil.copy2(source, temporary.name)
                     os.link(temporary.name, destination)
             source.unlink(missing_ok=True)
-            LOG.info("Saved %s", destination)
+            Path(str(source) + ".json").unlink(missing_ok=True)
+            tone = metadata["ctcss"].get("tone_hz")
+            description = f"{tone:g} Hz" if isinstance(tone, (int, float)) else metadata["ctcss"]["status"]
+            code = metadata["ctcss"].get("talkabout_code")
+            if code is not None:
+                description += f" / Talkabout {code}"
+            LOG.info("Saved %s (CTCSS: %s)", destination, description)
             return destination
         except FileExistsError:
             if os.path.samefile(source, destination):
                 source.unlink(missing_ok=True)
+                Path(str(source) + ".json").unlink(missing_ok=True)
                 return destination
             suffix += 1
-            destination = base.with_name(f"{base.stem}-{suffix:02d}.mp3")
+            destination = base.with_name(f"{base.stem}-dup{suffix:02d}.mp3")
 
 
-def publish_completed(config, stop=None):
+def publish_completed(config, stop=None, retry_after=None):
     root = config["recording"]["directory"]
     incoming = work_directory(config) / "incoming"
     count = 0
+    retry_after = {} if retry_after is None else retry_after
+    cancel = stop if stop is not None else threading.Event()
     # Also accept old-layout completed files during the transition. New-format
     # filenames do not match NAME, so already-published audio is never moved.
     for source in chain(incoming.rglob("*.mp3"), root.rglob("FRS*.mp3")):
@@ -239,10 +341,32 @@ def publish_completed(config, stop=None):
         destination = destination_path(root, source)
         if destination is None:
             continue
+        if time.monotonic() < retry_after.get(str(source), 0):
+            continue
         try:
-            publish_file(source, destination)
+            metadata = recording_metadata(source, config)
+            code = metadata["ctcss"]["talkabout_code"]
+            if code is not None:
+                destination = destination.with_name(f"{destination.stem}-{code}.mp3")
+            if config["voice"]["enabled"] and source.is_relative_to(incoming):
+                activity = voice_gate.analyze(source, config["voice"], work_directory(config), cancel)
+                if not activity["accepted"]:
+                    LOG.info("Rejected %s: speech %.2fs / %.2fs (%.1f%%); CTCSS %s",
+                             source.name, activity["speech_seconds"], activity["audio_seconds"],
+                             100 * activity["speech_fraction"],
+                             metadata["ctcss"].get("tone_hz") or metadata["ctcss"]["status"])
+                    source.unlink()
+                    Path(str(source) + ".json").unlink(missing_ok=True)
+                    retry_after.pop(str(source), None)
+                    continue
+                metadata["voice_activity"] = activity
+            publish_file(source, destination, metadata)
+            retry_after.pop(str(source), None)
             count += 1
-        except OSError as exc:
+        except InterruptedError:
+            break
+        except (OSError, ValueError, RuntimeError) as exc:
+            retry_after[str(source)] = time.monotonic() + 60
             LOG.warning("Will retry saving %s: %s", source, exc)
     return count
 
@@ -283,6 +407,7 @@ def run_service(config, binary):
     state = work_directory(config)
     stop = threading.Event()
     handlers = {}
+    retry_after = {}
     with (state / "recorder.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -300,6 +425,10 @@ def run_service(config, binary):
             child = subprocess.Popen([binary, "-F", "-e", "-c", str(generated)])
             LOG.info("Monitoring FRS channels %s; receiver PID %d",
                      ", ".join(str(c["number"]) for c in config["channels"]), child.pid)
+            if config["voice"]["enabled"]:
+                LOG.info("Voice gate: threshold %.2f, at least %.2fs speech and %.1f%% of clip",
+                         config["voice"]["threshold"], config["voice"]["min_speech_seconds"],
+                         100 * config["voice"]["min_speech_fraction"])
             next_disk_check = time.monotonic() + 10
             try:
                 while not stop.is_set():
@@ -310,11 +439,11 @@ def run_service(config, binary):
                     if time.monotonic() >= next_disk_check:
                         check_disk(config)
                         next_disk_check = time.monotonic() + 10
-                    publish_completed(config, stop)
+                    publish_completed(config, stop, retry_after)
                     stop.wait(2)
             finally:
                 stop_receiver(child)
-                publish_completed(config)
+                publish_completed(config, stop if config["voice"]["enabled"] else None, retry_after)
             return 0
         finally:
             if child is not None:
@@ -330,20 +459,28 @@ def main():
     subparsers.add_parser("check", help="validate settings without opening the receiver")
     subparsers.add_parser("render", help="print generated RTLSDR-Airband configuration")
     run = subparsers.add_parser("run", help="run the recording service")
-    run.add_argument("--binary", default="/usr/local/bin/rtl_airband")
+    run.add_argument("--binary", help="override receiver.binary")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
         config = load_config(args.config)
+        if config["voice"]["enabled"]:
+            voice_gate.check_resources(config["voice"])
         if args.command == "check":
             print("Configuration OK. Channels: " +
                   ", ".join(str(c["number"]) for c in config["channels"]))
         elif args.command == "render":
             print(render_config(config), end="")
         else:
-            return run_service(config, args.binary)
+            binary = args.binary or str(config["receiver"]["binary"])
+            capability = subprocess.run(
+                [binary, "-T"], capture_output=True, text=True, timeout=5
+            )
+            if capability.returncode or capability.stdout.strip() != "ctcss-metadata-v1":
+                raise RuntimeError("Receiver lacks CTCSS metadata support. Run 'just build-receiver'.")
+            return run_service(config, binary)
         return 0
-    except (OSError, ValueError, RuntimeError) as exc:
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         LOG.error("%s", exc)
         return 1
 

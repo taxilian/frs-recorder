@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 import transcriber
+from test_voice_gate import short_mp3
 
 
 class TranscriberTests(unittest.TestCase):
@@ -61,7 +62,8 @@ class TranscriberTests(unittest.TestCase):
         self.assertEqual(self.config["model"], self.model)
 
     def test_bad_config_is_rejected(self):
-        for value in ('threads=0', 'threads=true', 'unknown=2', 'language="!bad!"'):
+        for value in ('threads=0', 'threads=true', 'unknown=2', 'language="!bad!"',
+                      'prompt=42', 'prompt=true', 'prompt="' + 'x' * 1001 + '"'):
             self.settings.write_text(
                 'recorder_config="recorder.toml"\nbinary="fake-whisper"\nmodel="model.bin"\n' + value
             )
@@ -72,6 +74,51 @@ class TranscriberTests(unittest.TestCase):
         self.model.unlink()
         with self.assertRaises(ValueError):
             transcriber.load_config(self.settings)
+
+    def test_vocabulary_hints_are_passed_to_decoder_without_postprocessing(self):
+        prompt = "Radio terminology: North Desk, Station One, copy that, radio check."
+        with self.settings.open("a") as stream:
+            stream.write(f'prompt="{prompt}"\n')
+        config = transcriber.load_config(self.settings)
+        source = self.audio()
+        original = transcriber.run_command
+        commands = []
+
+        def run(command, stop, timeout):
+            commands.append(command)
+            return original(command, stop, timeout)
+
+        with patch("transcriber.run_command", side_effect=run):
+            transcriber.transcribe_file(source, config, self.stop)
+        whisper = next(command for command in commands if "--output-txt" in command)
+        self.assertEqual(whisper[whisper.index("--prompt") + 1], prompt)
+        # The hint isn't appended to the result and doesn't rewrite recognition.
+        self.assertEqual(source.with_suffix(".txt").read_text(), "Radio check, one two three.\n")
+
+    def test_empty_prompt_is_not_passed_to_whisper(self):
+        source = self.audio()
+        original = transcriber.run_command
+        commands = []
+
+        def run(command, stop, timeout):
+            commands.append(command)
+            return original(command, stop, timeout)
+
+        with patch("transcriber.run_command", side_effect=run):
+            transcriber.transcribe_file(source, self.config, self.stop)
+        self.assertTrue(all("--prompt" not in command for command in commands))
+
+    def test_multiline_vocabulary_keeps_names_and_normalizes_whitespace(self):
+        with self.settings.open("a") as stream:
+            stream.write('prompt="""North Desk, this is Station One, go ahead.\n'
+                         'Station One, this is Station Two.\n'
+                         'Example Desk, Example Station.\n'
+                         'Main Hall, Conference Lounge."""\n')
+        prompt = transcriber.load_config(self.settings)["prompt"]
+        self.assertNotIn("\n", prompt)
+        for name in ("North Desk", "Station One", "Station Two", "Example Desk",
+                     "Example Station", "Main Hall", "Conference Lounge"):
+            self.assertIn(name, prompt)
 
     def test_real_decode_and_sibling_text_original_audio_unchanged(self):
         source = self.audio()
@@ -86,6 +133,14 @@ class TranscriberTests(unittest.TestCase):
         self.assertEqual(list(self.config["work_directory"].glob("job-*")), [])
         self.assertEqual(list(self.root.rglob("*.sqlite3")), [])
 
+    def test_short_mp3_decodes_for_transcription_without_changing_source(self):
+        source = self.directory / "143053.mp3"
+        short_mp3(source)
+        before = source.read_bytes()
+        self.assertEqual(self.worker.scan(self.stop), 1)
+        self.assertEqual(source.with_suffix(".txt").read_text(), "Radio check, one two three.\n")
+        self.assertEqual(source.read_bytes(), before)
+
     def test_existing_transcript_including_empty_is_never_overwritten(self):
         for text in ("edited by user", ""):
             source = self.audio()
@@ -94,6 +149,28 @@ class TranscriberTests(unittest.TestCase):
                 self.assertEqual(self.worker.scan(self.stop), 0)
                 transcribe.assert_not_called()
             self.assertEqual(source.with_suffix(".txt").read_text(), text)
+
+    def test_whisper_segment_lines_are_joined_with_spaces(self):
+        source = self.audio()
+        self.binary.write_text(
+            "#!/usr/bin/python3\n"
+            "from pathlib import Path\nimport sys\n"
+            "Path(sys.argv[sys.argv.index('--output-file')+1] + '.txt').write_text("
+            "'  less noise\\neach time.\\r\\n\\n  This is channel 15.\\t\\n')\n"
+        )
+        self.assertEqual(self.worker.scan(self.stop), 1)
+        self.assertEqual(source.with_suffix(".txt").read_text(),
+                         "less noise each time. This is channel 15.\n")
+
+    def test_talkabout_suffix_is_preserved_on_transcript(self):
+        source = self.audio("143052-20.mp3")
+        source.with_suffix(".json").write_text('{"ctcss":{"talkabout_code":20}}')
+        self.assertEqual(self.worker.scan(self.stop), 1)
+        self.assertEqual(source.with_suffix(".txt").name, "143052-20.txt")
+        self.assertTrue(source.with_suffix(".txt").is_file())
+        self.assertEqual(
+            source.with_suffix(".json").read_text(), '{"ctcss":{"talkabout_code":20}}'
+        )
 
     def test_existing_files_are_picked_up_after_restart(self):
         source = self.audio()

@@ -1,0 +1,366 @@
+diff --git a/CLAUDE.md b/CLAUDE.md
+index c95d43f..387436a 100644
+--- a/CLAUDE.md
++++ b/CLAUDE.md
+@@ -144,6 +144,17 @@ uv run pylint system_tests/conftest.py system_tests/helpers/ system_tests/tests/
+ 
+ ## Architecture
+ 
++### Local CTCSS metadata extension
++
++Branch `dev/ctcss-metadata` adds opt-in `ctcss_metadata = true` on mono channel
++file outputs. `CTCSSReport` surveys uncompressed `waveout` before LAME filtering
++and writes `<audio>.json` before the completed MP3 is exposed. It identifies
++standard tones independently of the configured CTCSS gate and reports insufficient
++or ambiguous evidence explicitly. It resets for each file/part. `-T` reports the
++capability marker `ctcss-metadata-v1`. Tests are in `src/test_ctcss_report.cpp`.
++This is a local extension, not upstream functionality. A future upstream PR needs
++a wiki update documenting the output option, JSON schema, and detection limits.
++
+ ### Reception Pipeline
+ 
+ ```
+diff --git a/src/config.cpp b/src/config.cpp
+index d8e26f1..4144078 100644
+--- a/src/config.cpp
++++ b/src/config.cpp
+@@ -175,6 +175,10 @@ static int parse_outputs(libconfig::Setting& outs, channel_t* channel, int i, in
+             fdata->basename = outs[o]["filename_template"].c_str();
+             fdata->dated_subdirectories = outs[o].exists("dated_subdirectories") ? (bool)(outs[o]["dated_subdirectories"]) : false;
+             fdata->suffix = ".mp3";
++            fdata->ctcss_metadata = outs[o].exists("ctcss_metadata") ? (bool)outs[o]["ctcss_metadata"] : false;
++            if (fdata->ctcss_metadata && (parsing_mixers || channel->mode != MM_MONO)) {
++                output_error(i, j, o, parsing_mixers, "ctcss_metadata requires a mono channel file output");
++            }
+ 
+             fdata->continuous = outs[o].exists("continuous") ? (bool)(outs[o]["continuous"]) : false;
+             fdata->append = (!outs[o].exists("append")) || (bool)(outs[o]["append"]);
+diff --git a/src/ctcss_report.h b/src/ctcss_report.h
+new file mode 100644
+index 0000000..e611918
+--- /dev/null
++++ b/src/ctcss_report.h
+@@ -0,0 +1,144 @@
++#ifndef CTCSS_REPORT_H
++#define CTCSS_REPORT_H
++
++#include <algorithm>
++#include <cmath>
++#include <iomanip>
++#include <map>
++#include <sstream>
++#include <vector>
++#include "ctcss.h"
++#include "filters.h"
++
++// Independent of the configured CTCSS squelch: survey the actual, uncompressed
++// audio written to a file, without treating the required tone as evidence.
++class CTCSSReport {
++   public:
++    explicit CTCSSReport(int rate = 16000)
++        : rate_(rate), filter_a_(300, rate), filter_b_(300, rate) {}
++
++    void reset(int rate) { *this = CTCSSReport(rate); }
++
++    void process(const float* audio, size_t count) {
++        for (size_t i = 0; i < count; ++i) {
++            float sample = audio[i], imaginary = 0;
++            block_power_ += static_cast<double>(sample) * sample;
++            filter_a_.apply(sample, imaginary);
++            filter_b_.apply(sample, imaginary);
++            samples_++;
++            if (++decimation_ < rate_ / 1000) {
++                continue;
++            }
++            decimation_ = 0;
++            window_.push_back(sample);
++            power_window_.push_back(block_power_ / (rate_ / 1000));
++            block_power_ = 0;
++            if (window_.size() == 1000) {
++                analyze();
++                window_.erase(window_.begin(), window_.begin() + 500);
++                power_window_.erase(power_window_.begin(), power_window_.begin() + 500);
++            }
++        }
++    }
++
++    std::string json() const {
++        std::ostringstream result;
++        result << std::fixed << std::setprecision(1);
++        const char* status = !hits_.empty() ? (hits_.size() == 1 ? "detected" : "multiple")
++                                          : (windows_ < 2 || ambiguous_ ? "undetermined" : "not_detected");
++        result << "{\"status\":\"" << status << "\",\"tone_hz\":";
++        if (hits_.size() == 1) {
++            result << hits_.begin()->first;
++        } else {
++            result << "null";
++        }
++        result << ",\"tones_hz\":[";
++        bool first = true;
++        for (const auto& hit : hits_) {
++            if (!first) {
++                result << ',';
++            }
++            result << hit.first;
++            first = false;
++        }
++        result << "],\"analyzed_seconds\":" << static_cast<double>(samples_) / rate_
++               << ",\"windows\":" << windows_ << ",\"source\":\"pre_mp3_audio\"}";
++        return result.str();
++    }
++
++   private:
++    void analyze() {
++        windows_++;
++        std::vector<double> audio(1000);
++        double mean = 0;
++        double full_band_power = 0;
++        for (float value : window_) {
++            mean += value / 1000.0;
++        }
++        for (double power : power_window_) {
++            full_band_power += power / 1000;
++        }
++        for (size_t i = 0; i < audio.size(); ++i) {
++            audio[i] = (window_[i] - mean) * (0.5 - 0.5 * std::cos(2 * M_PI * i / 999));
++        }
++
++        // Scan a half-Hz grid, not rounded FFT bins: otherwise adjacent CTCSS
++        // tones can collapse into one bin. Two stable overlapping windows are
++        // required so a brief voice/noise peak is not reported as a tone.
++        std::vector<double> powers;
++        for (int step = 0; step <= 420; ++step) {
++            const double frequency = 60 + step * 0.5;
++            const double coefficient = 2 * std::cos(2 * M_PI * frequency / 1000);
++            double a = 0, b = 0;
++            for (double sample : audio) {
++                double next = sample + coefficient * a - b;
++                b = a;
++                a = next;
++            }
++            powers.push_back(std::max(0.0, a * a + b * b - coefficient * a * b));
++        }
++        const size_t peak = std::max_element(powers.begin(), powers.end()) - powers.begin();
++        const double frequency = 60 + peak * 0.5;
++        double background = 0;
++        size_t background_count = 0;
++        for (size_t i = 0; i < powers.size(); ++i) {
++            if (std::abs(static_cast<int>(i) - static_cast<int>(peak)) > 6) {
++                background += powers[i];
++                background_count++;
++            }
++        }
++        background /= background_count;
++        float candidate = 0;
++        // Weak remnants of a strong voice-frequency sinusoid can alias into the
++        // tone band after decimation. Require appreciable power relative to the
++        // original full-band audio, not merely dominance over the low-band noise.
++        const double tone_power = 2 * powers[peak] / (499.5 * 499.5);
++        if (powers[peak] > 1e-10 && powers[peak] > 20 * background && tone_power > 0.001 * full_band_power) {
++            const auto nearest = std::min_element(CTCSS::standard_tones.begin(), CTCSS::standard_tones.end(),
++                                                 [frequency](float a, float b) { return std::abs(a - frequency) < std::abs(b - frequency); });
++            if (std::abs(*nearest - frequency) <= 0.8) {
++                candidate = *nearest;
++            } else {
++                ambiguous_ = true;
++            }
++        }
++        if (candidate && candidate == previous_) {
++            hits_[candidate]++;
++        }
++        previous_ = candidate;
++    }
++
++    int rate_;
++    LowpassFilter filter_a_, filter_b_;
++    size_t samples_ = 0;
++    int decimation_ = 0;
++    std::vector<float> window_;
++    std::vector<double> power_window_;
++    double block_power_ = 0;
++    size_t windows_ = 0;
++    bool ambiguous_ = false;
++    float previous_ = 0;
++    std::map<float, size_t> hits_;
++};
++
++#endif
+diff --git a/src/output.cpp b/src/output.cpp
+index a22cc22..d253437 100644
+--- a/src/output.cpp
++++ b/src/output.cpp
+@@ -424,6 +424,23 @@ static void close_file(output_t* output, bool drop = false) {
+                 log(LOG_ERR, "Could not delete %s: %s\n", fdata->file_path_tmp.c_str(), strerror(errno));
+             }
+         } else {
++            if (fdata->ctcss_metadata) {
++                const std::string path = fdata->file_path + ".json";
++                const std::string temporary = path + ".tmp";
++                FILE* metadata = fopen(temporary.c_str(), "w");
++                if (metadata) {
++                    const std::string content = "{\"ctcss\":" + fdata->ctcss_report.json() + "}\n";
++                    const bool written = fwrite(content.data(), 1, content.size(), metadata) == content.size();
++                    const bool closed = fclose(metadata) == 0;
++                    if (written && closed) {
++                        rename_if_exists(temporary.c_str(), path.c_str());
++                    } else {
++                        log(LOG_ERR, "Could not write CTCSS metadata %s\n", path.c_str());
++                    }
++                } else {
++                    log(LOG_ERR, "Could not open CTCSS metadata %s: %s\n", temporary.c_str(), strerror(errno));
++                }
++            }
+             rename_if_exists(fdata->file_path_tmp.c_str(), fdata->file_path.c_str());
+         }
+     }
+@@ -571,6 +588,9 @@ static bool output_file_ready(channel_t* channel, output_t* output) {
+         log(LOG_WARNING, "Cannot open output file %s (%s)\n", fdata->file_path_tmp.c_str(), strerror(errno));
+         return false;
+     }
++    if (fdata->ctcss_metadata) {
++        fdata->ctcss_report.reset(WAVE_RATE);
++    }
+ 
+     return true;
+ }
+@@ -644,6 +664,9 @@ void process_outputs(channel_t* channel, int cur_scan_freq) {
+             const auto& lamebuf = channel->outputs[k].lamebuf;
+             int mp3_bytes = 0;
+             if (channel->outputs[k].type == O_FILE) {
++                if (fdata->ctcss_metadata) {
++                    fdata->ctcss_report.process(channel->waveout, WAVE_BATCH);
++                }
+                 mp3_bytes = lame_encode_buffer_ieee_float(lame, channel->waveout, (channel->mode == MM_STEREO ? channel->waveout_r : NULL), WAVE_BATCH, lamebuf, LAMEBUF_SIZE);
+                 if (mp3_bytes < 0) {
+                     log(LOG_WARNING, "lame_encode_buffer_ieee_float: %d\n", mp3_bytes);
+diff --git a/src/rtl_airband.cpp b/src/rtl_airband.cpp
+index 9a569fe..b0adf77 100644
+--- a/src/rtl_airband.cpp
++++ b/src/rtl_airband.cpp
+@@ -745,7 +745,7 @@ int main(int argc, char* argv[]) {
+ #pragma GCC diagnostic warning "-Wwrite-strings"
+ 
+     int opt;
+-    char optstring[16] = "efFhvc:";
++    char optstring[16] = "efFhvc:T";
+ 
+ #ifdef NFM
+     strcat(optstring, "Q");
+@@ -789,6 +789,9 @@ int main(int argc, char* argv[]) {
+             case 'v':
+                 cout << "RTLSDR-Airband version " << RTL_AIRBAND_VERSION << "\n";
+                 exit(EXIT_SUCCESS);
++            case 'T':
++                cout << "ctcss-metadata-v1\n";
++                exit(EXIT_SUCCESS);
+             case 'h':
+             default:
+                 usage();
+diff --git a/src/rtl_airband.h b/src/rtl_airband.h
+index 8d58112..db7c1ce 100644
+--- a/src/rtl_airband.h
++++ b/src/rtl_airband.h
+@@ -45,6 +45,7 @@
+ #endif /* WITH_PULSEAUDIO */
+ 
+ #include "filters.h"
++#include "ctcss_report.h"
+ #include "input-common.h"  // input_t
+ #include "logging.h"
+ #include "squelch.h"
+@@ -147,6 +148,8 @@ struct file_data {
+     double split_max_idle_time;
+     bool split_include_transmission_start;
+     double split_tx_drop_shorter_than;
++    bool ctcss_metadata = false;
++    CTCSSReport ctcss_report;
+ 
+     // set per output file
+     timeval transmission_start_time;
+diff --git a/src/test_ctcss_report.cpp b/src/test_ctcss_report.cpp
+new file mode 100644
+index 0000000..a3111f9
+--- /dev/null
++++ b/src/test_ctcss_report.cpp
+@@ -0,0 +1,81 @@
++#include <gtest/gtest.h>
++#include <cmath>
++#include <random>
++#include <vector>
++#include "ctcss_report.h"
++
++static void add_audio(CTCSSReport& report, float tone, double seconds = 3) {
++    std::mt19937 generator(42);
++    std::normal_distribution<float> noise(0, 0.002);
++    std::vector<float> audio(static_cast<size_t>(seconds * 16000));
++    for (size_t i = 0; i < audio.size(); ++i) {
++        audio[i] = 0.3 * std::sin(2 * M_PI * 650 * i / 16000) + noise(generator);
++        if (tone > 0) {
++            audio[i] += 0.05 * std::sin(2 * M_PI * tone * i / 16000);
++        }
++    }
++    report.process(audio.data(), audio.size());
++}
++
++TEST(CTCSSReportTest, IdentifiesEveryStandardTone) {
++    for (float tone : CTCSS::standard_tones) {
++        CTCSSReport report;
++        add_audio(report, tone);
++        EXPECT_NE(report.json().find("\"status\":\"detected\""), std::string::npos) << tone << ": " << report.json();
++        std::ostringstream expected;
++        expected << std::fixed << std::setprecision(1) << "\"tone_hz\":" << tone;
++        EXPECT_NE(report.json().find(expected.str()), std::string::npos) << report.json();
++    }
++}
++
++TEST(CTCSSReportTest, NoToneIsNotInvented) {
++    CTCSSReport report;
++    add_audio(report, 0);
++    EXPECT_NE(report.json().find("\"status\":\"not_detected\""), std::string::npos) << report.json();
++}
++
++TEST(CTCSSReportTest, VoiceFrequencyAliasesAreNotReportedAsCTCSS) {
++    for (float frequency : {900.0f, 1200.0f, 1900.0f}) {
++        CTCSSReport report;
++        std::vector<float> audio(48000);
++        for (size_t i = 0; i < audio.size(); ++i) {
++            audio[i] = 0.3 * std::sin(2 * M_PI * frequency * i / 16000);
++        }
++        report.process(audio.data(), audio.size());
++        EXPECT_NE(report.json().find("\"status\":\"not_detected\""), std::string::npos) << report.json();
++    }
++}
++TEST(CTCSSReportTest, ShortSignalIsUndetermined) {
++    CTCSSReport report;
++    add_audio(report, 100, 0.5);
++    EXPECT_NE(report.json().find("\"status\":\"undetermined\""), std::string::npos);
++}
++
++TEST(CTCSSReportTest, BroadbandNoiseDoesNotBecomeATone) {
++    CTCSSReport report;
++    std::mt19937 generator(123);
++    std::normal_distribution<float> noise(0, 0.1);
++    std::vector<float> audio(80000);
++    for (float& sample : audio) {
++        sample = noise(generator);
++    }
++    report.process(audio.data(), audio.size());
++    EXPECT_NE(report.json().find("\"tone_hz\":null"), std::string::npos) << report.json();
++}
++
++TEST(CTCSSReportTest, NonstandardToneIsUndetermined) {
++    CTCSSReport report;
++    add_audio(report, 105);
++    EXPECT_NE(report.json().find("\"status\":\"undetermined\""), std::string::npos) << report.json();
++}
++
++TEST(CTCSSReportTest, MultipleTonesAndReset) {
++    CTCSSReport report;
++    add_audio(report, 100);
++    add_audio(report, 151.4);
++    EXPECT_NE(report.json().find("\"status\":\"multiple\""), std::string::npos) << report.json();
++    report.reset(16000);
++    add_audio(report, 88.5);
++    EXPECT_NE(report.json().find("\"tone_hz\":88.5"), std::string::npos) << report.json();
++    EXPECT_EQ(report.json().find("151.4"), std::string::npos);
++}

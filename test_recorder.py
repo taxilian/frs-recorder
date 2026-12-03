@@ -1,5 +1,6 @@
 import copy
 import errno
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -91,6 +92,73 @@ class RecorderTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.load()
 
+    def test_ctcss_is_optional_per_channel_and_validated(self):
+        self.settings["channels"][0]["ctcss_hz"] = 100
+        config = self.load()
+        output = recorder.render_config(config)
+        self.assertEqual(output.count("ctcss = 100.0;"), 1)
+        self.assertEqual(output.count("ctcss_metadata = true;"), 4)
+        for invalid in (True, "100.0", 0, 38, 105.0, float("nan")):
+            self.settings["channels"][0]["ctcss_hz"] = invalid
+            with self.assertRaises(ValueError):
+                self.load()
+
+    def test_detected_tone_sidecar_is_published_with_audio(self):
+        source = self.source()
+        Path(str(source) + ".json").write_text(json.dumps({
+            "ctcss": {"status": "detected", "tone_hz": 88.5,
+                      "tones_hz": [88.5], "source": "pre_mp3_audio"}
+        }))
+        with self.assertLogs("frs-recorder", level="INFO") as logs:
+            self.assertEqual(recorder.publish_completed(self.config), 1)
+        self.assertTrue(any("CTCSS: 88.5 Hz" in line for line in logs.output))
+        target = self.root / "audio/FRS01/2026-11-24/12/120000-8.mp3"
+        metadata = json.loads(target.with_suffix(".json").read_text())
+        self.assertEqual(metadata["channel"], 1)
+        self.assertEqual(metadata["ctcss"]["tone_hz"], 88.5)
+        self.assertEqual(metadata["ctcss"]["talkabout_code"], 8)
+        self.assertIsNone(metadata["ctcss"]["required_hz"])
+        self.assertFalse(Path(str(source) + ".json").exists())
+
+    def test_metadata_exists_before_audio_becomes_visible(self):
+        self.source()
+        link = os.link
+
+        def check_link(source, destination):
+            destination = Path(destination)
+            if destination.suffix == ".mp3":
+                self.assertTrue(destination.with_suffix(".json").exists())
+            return link(source, destination)
+
+        with patch("recorder.os.link", side_effect=check_link):
+            self.assertEqual(recorder.publish_completed(self.config), 1)
+
+    def test_existing_json_is_not_overwritten_and_reserves_filename(self):
+        source = self.source()
+        target = recorder.destination_path(self.root / "audio", source)
+        target.parent.mkdir(parents=True)
+        target.with_suffix(".json").write_text('{"manual":true}')
+        self.assertEqual(recorder.publish_completed(self.config), 1)
+        self.assertEqual(target.with_suffix(".json").read_text(), '{"manual":true}')
+        self.assertTrue(target.with_name("120000-dup02.mp3").exists())
+
+    def test_metadata_only_interruption_recovers_same_filename(self):
+        source = self.source()
+        target = recorder.destination_path(self.root / "audio", source)
+        target.parent.mkdir(parents=True)
+        recorder.write_metadata(target.with_suffix(".json"),
+                                recorder.recording_metadata(source, self.config))
+        self.assertEqual(recorder.publish_completed(self.config), 1)
+        self.assertTrue(target.exists())
+        self.assertFalse(target.with_name("120000-dup02.mp3").exists())
+
+    def test_malformed_native_metadata_is_preserved_for_retry(self):
+        source = self.source()
+        Path(str(source) + ".json").write_text("[]")
+        self.assertEqual(recorder.publish_completed(self.config), 0)
+        self.assertTrue(source.exists())
+        self.assertEqual(list((self.root / "audio").rglob("*.mp3")), [])
+
     def test_render_multichannel_nfm_and_private_staging(self):
         output = recorder.render_config(self.config)
         self.assertEqual(output.count('modulation = "nfm";'), 4)
@@ -143,7 +211,7 @@ class RecorderTests(unittest.TestCase):
         directory = self.root / "audio/FRS01/2026-11-01/01"
         self.assertEqual(
             sorted(path.name for path in directory.glob("*.mp3")),
-            ["013000-02.mp3", "013000.mp3"],
+            ["013000-dup02.mp3", "013000.mp3"],
         )
 
     def test_channels_have_separate_directories(self):
@@ -161,7 +229,7 @@ class RecorderTests(unittest.TestCase):
         self.assertEqual(recorder.publish_completed(self.config), 1)
         directory = self.root / "audio/FRS01/2026-11-24/12"
         self.assertEqual((directory / "120000.mp3").read_bytes(), b"completed audio")
-        self.assertEqual((directory / "120000-02.mp3").read_bytes(), b"second transmission")
+        self.assertEqual((directory / "120000-dup02.mp3").read_bytes(), b"second transmission")
 
     def test_retry_after_restart_does_not_duplicate_linked_file(self):
         source = self.source()
@@ -184,6 +252,8 @@ class RecorderTests(unittest.TestCase):
         link = os.link
 
         def cross_device(source_path, destination):
+            if Path(destination).suffix == ".json":
+                return link(source_path, destination)
             if Path(source_path) == source:
                 raise OSError(errno.EXDEV, "cross-device link")
             self.assertTrue(Path(source_path).name.startswith(".publish-"))
@@ -238,7 +308,10 @@ class RecorderTests(unittest.TestCase):
         fake = self.root / "fake_receiver"
         fake.write_text(
             "#!/usr/bin/python3\n"
-            "import pathlib, signal, time\n"
+            "import pathlib, signal, time, sys\n"
+            "if '-T' in sys.argv:\n"
+            "    print('ctcss-metadata-v1')\n"
+            "    raise SystemExit(0)\n"
             "def stop(*args):\n"
             f"    pathlib.Path({str(target)!r}).write_bytes(b'final audio')\n"
             "    raise SystemExit(0)\n"

@@ -1,6 +1,7 @@
 # Captured audio, transcripts, runtime state, and downloaded models.
 /data/
 /models/
+/bin/
 *.mp3
 *.wav
 *.flac
@@ -26,10 +27,16 @@ htmlcov/
 /dist/
 
 # Private overrides and credentials; safe example environment files are allowed.
+/config.toml
+/transcription.toml
+/discord.toml
 .env
 .env.*
 !.env.example
 *.local.toml
+.discord-token
+.venv-discord/
+.venv-server/
 
 # Runtime leftovers outside the normal data directory.
 .frs-recorder/
