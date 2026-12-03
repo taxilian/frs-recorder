@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Transcribe completed recordings locally into sibling .txt files."""
+"""Transcribe completed recordings locally or over a trusted VPN into sibling .txt files."""
 
 import argparse
 import fcntl
@@ -16,6 +16,7 @@ import tomllib
 
 import recorder
 from process_utils import run_command
+import remote_transcription
 
 
 LOG = logging.getLogger("frs-transcriber")
@@ -35,20 +36,28 @@ def load_config(path):
         "retry_seconds": 60,
         "timeout_seconds": 1800,
         "prompt": "",
+        "backend": "local",
+        "server_url": "",
+        "remote_timeout_seconds": 120,
     }
     recorder.only_keys(raw, defaults.keys(), "transcription")
     config = {**defaults, **raw}
     if not isinstance(config["prompt"], str) or len(config["prompt"]) > 1000:
         raise ValueError("prompt must be a short string (at most 1000 characters)")
     config["prompt"] = " ".join(config["prompt"].split())
+    if config["backend"] not in ("local", "remote"):
+        raise ValueError("backend must be local or remote")
+    if config["backend"] == "remote":
+        config["server_url"] = remote_transcription.validate_url(config["server_url"])
+    recorder.number(config["remote_timeout_seconds"], "remote_timeout_seconds", 1, 3600)
     for key in ("recorder_config", "binary", "model"):
         value = config[key]
         if not isinstance(value, str) or not value:
             raise ValueError(f"{key} must be a nonempty path")
         config[key] = (path.parent / value).resolve()
-    if not config["binary"].is_file() or not os.access(config["binary"], os.X_OK):
+    if config["backend"] == "local" and (not config["binary"].is_file() or not os.access(config["binary"], os.X_OK)):
         raise ValueError(f"Whisper executable not available: {config['binary']}")
-    if not config["model"].is_file() or config["model"].stat().st_size == 0:
+    if config["backend"] == "local" and (not config["model"].is_file() or config["model"].stat().st_size == 0):
         raise ValueError(f"Whisper model not available: {config['model']}")
     if not isinstance(config["language"], str) or not re.fullmatch(
         r"[a-z]{2,3}|auto", config["language"]
@@ -81,11 +90,7 @@ def write_transcript(destination, text):
     return True
 
 
-def transcribe_file(source, config, stop):
-    destination = source.with_suffix(".txt")
-    if destination.exists():
-        return False
-    before = source.stat()
+def recognize_local(source, config, stop):
     with tempfile.TemporaryDirectory(prefix="job-", dir=config["work_directory"]) as temporary:
         work = Path(temporary)
         wav = work / "audio.wav"
@@ -106,18 +111,33 @@ def transcribe_file(source, config, stop):
         # whisper.cpp writes one line per decoding segment, not per audible pause
         # or paragraph. Do not expose those arbitrary boundaries as formatting.
         text = " ".join(output.with_suffix(".txt").read_text(encoding="utf-8").split())
-        after = source.stat()
-        if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
-            raise RuntimeError(f"Audio changed while being transcribed: {source}")
-        if stop.is_set():
-            raise InterruptedError("Transcription service stopping")
-        return write_transcript(destination, text + "\n" if text else "")
+        return text
+
+
+def transcribe_file(source, config, stop):
+    destination = source.with_suffix(".txt")
+    if destination.exists():
+        return False
+    before = source.stat()
+    if config.get("backend", "local") == "remote":
+        text = remote_transcription.transcribe(source, config, stop)
+    else:
+        text = recognize_local(source, config, stop)
+    text = " ".join(text.split())
+    after = source.stat()
+    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+        raise RuntimeError(f"Audio changed while being transcribed: {source}")
+    if stop.is_set():
+        raise InterruptedError("Transcription service stopping")
+    return write_transcript(destination, text + "\n" if text else "")
 
 
 class Transcriber:
     def __init__(self, config):
         self.config = config
         self.retry_after = {}
+        self.remote_retry_at = 0
+        self.remote_offline = False
         config["work_directory"].mkdir(parents=True, exist_ok=True)
 
     def check_disk(self):
@@ -127,6 +147,8 @@ class Transcriber:
 
     def scan(self, stop):
         count = 0
+        if time.monotonic() < self.remote_retry_at:
+            return count
         candidates = []
         for path in self.config["directory"].rglob("*.mp3"):
             if stop.is_set():
@@ -151,11 +173,21 @@ class Transcriber:
                     self.retry_after.pop(str(path), None)
                     LOG.info("Saved %s (%.1fs processing)",
                              path.with_suffix(".txt"), time.monotonic() - started)
+                    if self.remote_offline:
+                        LOG.info("Transcription server recovered; draining queued recordings")
+                        self.remote_offline = False
             except InterruptedError:
                 break
             except (OSError, ValueError, RuntimeError) as exc:
-                self.retry_after[str(path)] = time.monotonic() + self.config["retry_seconds"]
+                delay = getattr(exc, "retry_after", None) or self.config["retry_seconds"]
+                self.retry_after[str(path)] = time.monotonic() + delay
                 LOG.warning("Will retry %s: %s", path, exc)
+                if isinstance(exc, remote_transcription.RemoteError) and exc.retryable:
+                    self.remote_retry_at = time.monotonic() + min(30, delay)
+                    self.remote_offline = True
+                    LOG.warning("Remote transcription unavailable/busy; recordings retained; retry in %.1fs",
+                                min(30, delay))
+                    break
         return count
 
 
@@ -171,8 +203,12 @@ def run_foreground(config):
         for sig in (signal.SIGTERM, signal.SIGINT):
             handlers[sig] = signal.signal(sig, lambda *_: stop.set())
         try:
-            LOG.info("Watching %s; model %s, %d threads, local processing only",
-                     config["directory"], config["model"].name, config["threads"])
+            if config.get("backend", "local") == "remote":
+                LOG.info("Watching %s; remote transcription via %s; originals retained on this Pi",
+                         config["directory"], config["server_url"])
+            else:
+                LOG.info("Watching %s; model %s, %d threads, local processing only",
+                         config["directory"], config["model"].name, config["threads"])
             while not stop.is_set():
                 worker.scan(stop)
                 stop.wait(config["poll_seconds"])
@@ -186,12 +222,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path(__file__).with_name("transcription.toml"))
     parser.add_argument("command", choices=("check", "run"))
+    parser.add_argument("--online", action="store_true", help="check remote readiness and vocabulary budget without uploading audio")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
         config = load_config(args.config)
         if args.command == "check":
-            print(f"Configuration OK. Local transcription of {config['directory']}")
+            print(f"Configuration OK. {config['backend']} transcription of {config['directory']}")
+            if args.online:
+                if config["backend"] != "remote":
+                    raise ValueError("--online requires backend=remote")
+                health, prompt = remote_transcription.check(config)
+                print(f"Server ready: {health['model']}; vocabulary {prompt['tokens']}/{prompt['limit']} tokens")
             return 0
         run_foreground(config)
         return 0

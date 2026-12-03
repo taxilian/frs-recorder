@@ -34,8 +34,7 @@ Omit `code` to link **all tones** on that FRS channel, including no detected ton
 Exact-code links take precedence over all-tone links; each transcript goes to one
 destination, not both. Only analog codes **1–38** are supported, not DCS.
 
-The current installation requires **code 20 (131.8 Hz)** on FRS 15, 17, 20, and 22.
-These receiver tone requirements also act as a Discord safety filter: other,
+Receiver tone requirements in your private configuration also act as a Discord safety filter: other,
 missing, or unknown detected codes are not sent, even for an already-assigned
 queued job or historical audio backfill. They remain on disk; status counts
 undelivered excluded jobs as `tone_filtered`. A wildcard link cannot override the

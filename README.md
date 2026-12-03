@@ -66,6 +66,12 @@ publication; existing saved files are never screened or deleted automatically.
 
 ## Start everything
 
+Live configuration is private and Git-ignored: `config.toml`,
+`transcription.toml`, and `discord.toml`. On a fresh Pi checkout, use
+`just init-config` to create neutral examples without overwriting existing
+settings. Vocabulary stays in the private client configuration and is sent with
+each remote transcription request; it is not built into the server.
+
 For a persistent **`large-v3` transcription server on a faster VPN computer**,
 see [remote transcription setup](docs/transcription-server.md). The Pi uploads
 recordings, saves returned transcripts, and keeps the same Discord audio-first
@@ -97,9 +103,8 @@ remain available (`just discord-bot` is an alias, not a second worker).
 
 Settings: `/home/richard/frs-recorder/config.toml`.
 
-Currently monitors **FRS 15, 17, 20, and 22**. All four currently require
-**Talkabout code 20 (131.8 Hz)** via `ctcss_hz = 131.8`.
-Discord also enforces the configured tone requirements against queued
+Choose channels and any `ctcss_hz` tone requirements in your private configuration.
+Discord also enforces those configured tone requirements against queued
 transcripts and audio backfill; other/no-tone items are retained but not sent.
 
 Change the `number` in each
