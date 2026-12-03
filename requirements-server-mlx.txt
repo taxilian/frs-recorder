@@ -1,0 +1,2 @@
+-r requirements-server-common.txt
+mlx-whisper>=0.4.2,<1

@@ -1,7 +1,7 @@
 # Transcription on a faster computer over a VPN
 
 The Raspberry Pi still receives/saves audio, screens for speech, and runs the
-Discord bot. A **single persistent faster-whisper server** on another computer
+Discord bot. A **single persistent Whisper server** on another computer
 loads a larger model once. The Pi uploads each completed MP3 and vocabulary
 prompt, receives text, and atomically saves the normal sibling `.txt`. Discord
 then updates the original audio/pending message. No Discord credentials are
@@ -14,11 +14,9 @@ subscription or per-minute service charge; inference uses your hardware.
 
 Clone your Git repository, or transfer a source archive. You do **not** need the
 Pi's `data/`, `models/`, receiver binaries, or `.discord-token`. The server only
-requires Python 3.10+, `transcription_server.py`, `transcription_protocol.py`,
-and `requirements-server.txt`. No live configuration or staff roster is in the
+requires the source files and a Python capable of running `setup_server.py`
+(Python 3.10+ is recommended). No live configuration or staff roster is in the
 source repository; the Pi sends its private language/prompt with each request.
-Python 3.11/3.12 is a conservative choice for
-machine-learning package compatibility.
 
 This is intentionally **not authenticated**. Bind to the computer's VPN IP and
 allow the port only on the trusted VPN. Do not publish/forward it to the internet.
@@ -27,54 +25,86 @@ used if desired. No public service or cloud speech API receives the audio.
 
 ## 2. Install and start the server
 
-### Linux / NVIDIA GPU
+### Automatic setup: macOS, Linux, Windows
 
 ```bash
-python3 -m venv .venv-server
-.venv-server/bin/python -m pip install -r requirements-server.txt
-.venv-server/bin/python transcription_server.py \
-  --host YOUR_SERVER_VPN_IP --port 8765 \
-  --model large-v3 --device cuda --compute-type float16
+python3 setup_server.py
+.venv-server/bin/python transcription_server.py --host YOUR_SERVER_VPN_IP
 ```
 
-The NVIDIA driver and the CUDA/cuDNN runtime libraries required by CTranslate2
-must be installed. Current faster-whisper releases generally need CUDA 12 and
-cuDNN 9; follow the [faster-whisper installation instructions](https://github.com/SYSTRAN/faster-whisper#gpu)
-for your actual installed version. An NVIDIA GPU with roughly 8 GB or more VRAM
-is a reasonable starting point; actual memory/throughput depends on hardware
-and settings. This project does not require a particular GPU.
-
-If `just` is installed:
+Or, with `just`:
 
 ```bash
 just transcription-server-install
 just transcription-server YOUR_SERVER_VPN_IP
 ```
 
-That recipe uses automatic device/compute selection. The explicit NVIDIA command
-above makes the desired GPU settings clear.
+The setup script does **not** trust the `python3` version for ML dependencies:
 
-### CPU, including macOS
+- It uses `uv` (bootstrapped privately if needed) to obtain a **native Python 3.12**.
+  No Homebrew/system Python replacement or root access is required.
+- It creates `.venv-server` with that Python, including pip, and installs only
+  the appropriate backend's dependencies.
+- A failed/incompatible environment, such as Python 3.15, is renamed to
+  `.venv-server.backup-TIMESTAMP`, **not deleted**. Compatible 3.12 environments
+  are reused. Bootstrap and backup environments are Git-ignored.
+- On **Apple Silicon macOS**, it installs **MLX Whisper**, not faster-whisper/
+  ONNX Runtime. The server uses Apple's **Metal GPU** and the MLX conversion of
+  `large-v3` automatically.
+- On other systems, it installs **faster-whisper**. At server startup it chooses
+  NVIDIA CUDA/float16 if CUDA is available, otherwise CPU/int8. If automatic CUDA
+  model initialization fails, it warns and falls back to CPU/int8; an explicitly
+  requested `--device cuda` fails instead of silently overriding your choice.
+- Initial setup needs internet for uv, Python, and dependencies. Model download
+  happens once at server startup. Failed setup can be rerun.
+
+`venv` by itself cannot select/download an interpreter it does not have; `uv`
+handles that step. Python 3.15 remains installed and unchanged on your machine.
+Use a native ARM terminal/Python on Apple Silicon, not Rosetta; setup reports
+that mismatch rather than silently choosing an Intel CPU backend.
+
+The server logs its selected backend/device/model, also exposed in `/health`.
+Apple MLX/Metal needs a macOS version supported by the installed MLX package;
+large-v3 requires several GB of unified memory. `--model large-v3-turbo` is a
+smaller/faster option and is mapped to the correct MLX repository automatically.
+
+### Explicit overrides
+
+NVIDIA:
 
 ```bash
 .venv-server/bin/python transcription_server.py \
-  --host YOUR_SERVER_VPN_IP --model large-v3 \
+  --host YOUR_SERVER_VPN_IP --backend faster-whisper \
+  --model large-v3 --device cuda --compute-type float16
+```
+
+The NVIDIA driver and CUDA/cuDNN runtime libraries required by CTranslate2 still
+need to be installed; setup does not change GPU drivers. Current faster-whisper
+releases generally need CUDA 12 and cuDNN 9; see the
+[faster-whisper GPU instructions](https://github.com/SYSTRAN/faster-whisper#gpu).
+
+CPU:
+
+```bash
+.venv-server/bin/python transcription_server.py \
+  --host YOUR_SERVER_VPN_IP --backend faster-whisper --model large-v3 \
   --device cpu --compute-type int8 --cpu-threads 8
 ```
 
 Adjust the thread count for that computer. Large-model CPU inference may still
-be slow: measure against your radio traffic. This backend does not use Apple's
-Metal GPU. If `large-v3` cannot keep up, `--model large-v3-turbo` is an alternative.
+be slow. To deliberately install the non-default backend on a Mac, run
+`python3 setup_server.py --backend faster-whisper` first; normally leave backend
+selection automatic. MLX does not implement beam search, so it uses greedy
+temperature-0 decoding; faster-whisper uses the configured beam size (default 5).
 
 ### Windows
 
 ```powershell
-py -3 -m venv .venv-server
-.\.venv-server\Scripts\python.exe -m pip install -r requirements-server.txt
-.\.venv-server\Scripts\python.exe transcription_server.py --host YOUR_SERVER_VPN_IP --model large-v3 --device cuda --compute-type float16
+py -3 setup_server.py
+.\.venv-server\Scripts\python.exe transcription_server.py --host YOUR_SERVER_VPN_IP
 ```
 
-Use CPU/int8 flags instead when there is no supported NVIDIA GPU.
+The same automatic CUDA/CPU detection applies.
 
 ### Startup and storage
 
@@ -156,9 +186,10 @@ because the model/backend changed.
   cache if you want new inference. Existing Pi `.txt` files remain unchanged.
 - Requests are limited to 25 MiB of MP3 audio. Audio is base64-encoded in a bounded
   JSON body (roughly 33% wire overhead); normal radio clips are much smaller.
-- The server explicitly decodes MP3 through PyAV, including tiny tagless receiver
-  clips. It uses the provided initial prompt, English by default, beam search 5,
-  and no cross-recording conversational context.
+- Both backends explicitly decode MP3 through PyAV, including tiny tagless
+  receiver clips. They use the request's initial prompt and language (English by
+  default), and no cross-recording conversational context. MLX uses greedy
+  temperature-0 decoding; faster-whisper uses beam search 5 by default.
 
 This makes transport restart-safe; it does not solve underlying Wi-Fi faults or
 guarantee a particular model's accuracy. The Discord retry/attachment/edit queue

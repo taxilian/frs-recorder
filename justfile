@@ -27,8 +27,7 @@ transcribe:
 
 # Install the model server on the fast computer (not needed on the Pi).
 transcription-server-install:
-    python3 -m venv .venv-server
-    .venv-server/bin/python -m pip install -r requirements-server.txt
+    python3 setup_server.py
 
 # Foreground server; pass its VPN address, e.g. `just transcription-server 100.64.1.2`.
 transcription-server host="127.0.0.1":

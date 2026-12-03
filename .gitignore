@@ -37,6 +37,7 @@ htmlcov/
 .discord-token
 .venv-discord/
 .venv-server/
+.venv-server*/
 
 # Runtime leftovers outside the normal data directory.
 .frs-recorder/

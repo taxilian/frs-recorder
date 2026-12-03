@@ -233,7 +233,9 @@ def main():
                 if config["backend"] != "remote":
                     raise ValueError("--online requires backend=remote")
                 health, prompt = remote_transcription.check(config)
-                print(f"Server ready: {health['model']}; vocabulary {prompt['tokens']}/{prompt['limit']} tokens")
+                print(f"Server ready: {health['model']} "
+                      f"({health.get('backend', 'unknown')}/{health.get('device', 'unknown')}); "
+                      f"vocabulary {prompt['tokens']}/{prompt['limit']} tokens")
             return 0
         run_foreground(config)
         return 0
