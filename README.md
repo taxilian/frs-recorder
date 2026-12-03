@@ -77,6 +77,8 @@ see [remote transcription setup](docs/transcription-server.md). The Pi uploads
 recordings, saves returned transcripts, and keeps the same Discord audio-first
 workflow. Remote failures retain recordings for retry; no authentication is
 added, so the endpoint must be reachable only over a trusted network/VPN.
+An existing Pi can set `fallback_to_local = true`: attempt remote for every clip,
+use local Whisper for just that clip on failure, then try remote on the next.
 Server setup automatically provisions Python 3.12 and selects MLX/Metal on
 Apple Silicon Macs, or faster-whisper with CUDA/CPU detection elsewhere.
 

@@ -1,11 +1,10 @@
 """Cancellable stdlib HTTP client for the trusted-VPN transcription server."""
 
 import json
+import http.client
 from pathlib import Path
 import sys
-import urllib.error
 import urllib.parse
-import urllib.request
 
 from process_utils import run_command
 from transcription_protocol import MAX_AUDIO_BYTES, make_request, validate_response
@@ -16,11 +15,6 @@ class RemoteError(RuntimeError):
         super().__init__(message)
         self.retry_after = retry_after
         self.retryable = retryable
-
-
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args):
-        return None  # Never silently send radio audio to a redirected host.
 
 
 def validate_url(url):
@@ -37,33 +31,49 @@ def validate_url(url):
     return url.rstrip("/")
 
 
-def http_json(url, payload=None, timeout=120):
-    request = urllib.request.Request(
-        url, data=None if payload is None else json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json", "User-Agent": "FRSRecorder/1"},
-        method="GET" if payload is None else "POST",
-    )
+def http_json(url, payload=None, timeout=120, connect_timeout=5):
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("Expected an HTTP(S) transcription endpoint")
+    connection_type = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    connection = connection_type(parsed.hostname, parsed.port, timeout=connect_timeout)
     try:
-        with urllib.request.build_opener(NoRedirect()).open(request, timeout=timeout) as response:
-            body = response.read(4 * 1024 * 1024 + 1)
-            if len(body) > 4 * 1024 * 1024:
-                raise ValueError("Transcription response exceeds 4 MiB")
+        connection.connect()
+        # A connection gets only a short timeout. Once connected, allow the
+        # larger inference timeout while the server computes and returns text.
+        connection.sock.settimeout(timeout)
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+        connection.request(
+            "GET" if payload is None else "POST", path,
+            body=None if payload is None else json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json", "User-Agent": "FRSRecorder/1"},
+        )
+        response = connection.getresponse()
+        maximum = 4 * 1024 * 1024 if 200 <= response.status < 300 else 4096
+        body = response.read(maximum + 1)
+        if len(body) > maximum:
+            raise ValueError("Transcription response exceeds size limit")
+        if 200 <= response.status < 300:
             return json.loads(body)
-    except urllib.error.HTTPError as exc:
         retry = None
         try:
-            retry = min(300, max(1, float(exc.headers.get("Retry-After", ""))))
+            retry = min(300, max(1, float(response.getheader("Retry-After", ""))))
         except (TypeError, ValueError):
             pass
         detail = ""
         try:
-            value = json.loads(exc.read(4096))
+            value = json.loads(body)
             if isinstance(value, dict) and isinstance(value.get("error"), str):
                 detail = ": " + value["error"][:500]
         except Exception:
             pass
-        raise RemoteError(f"Transcription server HTTP {exc.code}{detail}", retry,
-                          retryable=exc.code not in (400, 413, 415, 422)) from None
+        # Redirects are errors, never followed with private radio audio.
+        raise RemoteError(f"Transcription server HTTP {response.status}{detail}", retry,
+                          retryable=response.status not in (400, 413, 415, 422))
+    finally:
+        connection.close()
 
 
 def transcribe(source, config, stop):
@@ -72,8 +82,8 @@ def transcribe(source, config, stop):
     output = run_command([
         sys.executable, str(Path(__file__).resolve()), str(source),
         config["server_url"], config["language"], config["prompt"],
-        str(config["remote_timeout_seconds"]),
-    ], stop, config["remote_timeout_seconds"] + 5)
+        str(config["remote_timeout_seconds"]), str(config.get("remote_connect_timeout_seconds", 5)),
+    ], stop, config["remote_timeout_seconds"] + config.get("remote_connect_timeout_seconds", 5) + 5)
     value = json.loads(output)
     if not value.get("ok"):
         raise RemoteError(value.get("error", "Remote transcription failed"),
@@ -95,7 +105,7 @@ def check(config):
 
 def main():
     try:
-        source, url, language, prompt, timeout = sys.argv[1:]
+        source, url, language, prompt, timeout, connect_timeout = sys.argv[1:]
         path = Path(source)
         if path.stat().st_size > MAX_AUDIO_BYTES:
             raise ValueError("MP3 exceeds the 25 MiB upload limit")
@@ -103,7 +113,7 @@ def main():
             audio = stream.read(MAX_AUDIO_BYTES + 1)
         request = make_request(audio, language, prompt)
         result = validate_response(http_json(
-            validate_url(url) + "/v1/transcribe", request, float(timeout),
+            validate_url(url) + "/v1/transcribe", request, float(timeout), float(connect_timeout),
         ), request)
         print(json.dumps({"ok": True, "result": result}))
     except Exception as exc:

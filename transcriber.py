@@ -39,6 +39,8 @@ def load_config(path):
         "backend": "local",
         "server_url": "",
         "remote_timeout_seconds": 120,
+        "remote_connect_timeout_seconds": 5,
+        "fallback_to_local": False,
     }
     recorder.only_keys(raw, defaults.keys(), "transcription")
     config = {**defaults, **raw}
@@ -47,17 +49,21 @@ def load_config(path):
     config["prompt"] = " ".join(config["prompt"].split())
     if config["backend"] not in ("local", "remote"):
         raise ValueError("backend must be local or remote")
+    if type(config["fallback_to_local"]) is not bool:
+        raise ValueError("fallback_to_local must be true or false")
     if config["backend"] == "remote":
         config["server_url"] = remote_transcription.validate_url(config["server_url"])
     recorder.number(config["remote_timeout_seconds"], "remote_timeout_seconds", 1, 3600)
+    recorder.number(config["remote_connect_timeout_seconds"], "remote_connect_timeout_seconds", 1, 120)
     for key in ("recorder_config", "binary", "model"):
         value = config[key]
         if not isinstance(value, str) or not value:
             raise ValueError(f"{key} must be a nonempty path")
         config[key] = (path.parent / value).resolve()
-    if config["backend"] == "local" and (not config["binary"].is_file() or not os.access(config["binary"], os.X_OK)):
+    needs_local = config["backend"] == "local" or config["fallback_to_local"]
+    if needs_local and (not config["binary"].is_file() or not os.access(config["binary"], os.X_OK)):
         raise ValueError(f"Whisper executable not available: {config['binary']}")
-    if config["backend"] == "local" and (not config["model"].is_file() or config["model"].stat().st_size == 0):
+    if needs_local and (not config["model"].is_file() or config["model"].stat().st_size == 0):
         raise ValueError(f"Whisper model not available: {config['model']}")
     if not isinstance(config["language"], str) or not re.fullmatch(
         r"[a-z]{2,3}|auto", config["language"]
@@ -120,7 +126,19 @@ def transcribe_file(source, config, stop):
         return False
     before = source.stat()
     if config.get("backend", "local") == "remote":
-        text = remote_transcription.transcribe(source, config, stop)
+        try:
+            text = remote_transcription.transcribe(source, config, stop)
+        except InterruptedError:
+            raise  # Explicit shutdown must never start another inference.
+        except (OSError, ValueError, RuntimeError) as exc:
+            if stop.is_set():
+                raise InterruptedError("Transcription service stopping") from None
+            if not config.get("fallback_to_local", False):
+                raise
+            LOG.warning("Remote transcription failed for %s (%s); using local %s for this "
+                        "recording; the next recording will try remote again",
+                        source, exc, config["model"].name)
+            text = recognize_local(source, config, stop)
     else:
         text = recognize_local(source, config, stop)
     text = " ".join(text.split())
@@ -147,7 +165,7 @@ class Transcriber:
 
     def scan(self, stop):
         count = 0
-        if time.monotonic() < self.remote_retry_at:
+        if not self.config.get("fallback_to_local", False) and time.monotonic() < self.remote_retry_at:
             return count
         candidates = []
         for path in self.config["directory"].rglob("*.mp3"):
@@ -182,7 +200,8 @@ class Transcriber:
                 delay = getattr(exc, "retry_after", None) or self.config["retry_seconds"]
                 self.retry_after[str(path)] = time.monotonic() + delay
                 LOG.warning("Will retry %s: %s", path, exc)
-                if isinstance(exc, remote_transcription.RemoteError) and exc.retryable:
+                if (isinstance(exc, remote_transcription.RemoteError) and exc.retryable
+                        and not self.config.get("fallback_to_local", False)):
                     self.remote_retry_at = time.monotonic() + min(30, delay)
                     self.remote_offline = True
                     LOG.warning("Remote transcription unavailable/busy; recordings retained; retry in %.1fs",
@@ -206,6 +225,9 @@ def run_foreground(config):
             if config.get("backend", "local") == "remote":
                 LOG.info("Watching %s; remote transcription via %s; originals retained on this Pi",
                          config["directory"], config["server_url"])
+                if config.get("fallback_to_local", False):
+                    LOG.info("Per-recording fallback: local %s; remote is attempted for every recording",
+                             config["model"].name)
             else:
                 LOG.info("Watching %s; model %s, %d threads, local processing only",
                          config["directory"], config["model"].name, config["threads"])

@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 import transcriber
+from remote_transcription import RemoteError
 from test_voice_gate import short_mp3
 
 
@@ -74,6 +75,53 @@ class TranscriberTests(unittest.TestCase):
         self.model.unlink()
         with self.assertRaises(ValueError):
             transcriber.load_config(self.settings)
+
+    def test_remote_fallback_requires_a_working_local_install(self):
+        with self.settings.open("a") as stream:
+            stream.write('backend="remote"\nserver_url="http://127.0.0.1:8765"\nfallback_to_local=true\n')
+        self.model.unlink()
+        with self.assertRaisesRegex(ValueError, "model"):
+            transcriber.load_config(self.settings)
+
+    def test_fallback_flag_must_be_boolean(self):
+        with self.settings.open("a") as stream:
+            stream.write('fallback_to_local="yes"\n')
+        with self.assertRaises(ValueError):
+            transcriber.load_config(self.settings)
+
+    def test_remote_is_tried_for_every_recording_despite_previous_fallbacks(self):
+        sources = [self.audio(f"14305{i}.mp3") for i in range(3)]
+        self.config.update(backend="remote", fallback_to_local=True,
+                           server_url="http://127.0.0.1:1")
+        with patch("transcriber.remote_transcription.transcribe", side_effect=[
+            RemoteError("offline"), "Remote transcript.", TimeoutError("timed out"),
+        ]) as remote:
+            with patch("transcriber.recognize_local", return_value="Local transcript.") as local:
+                self.assertEqual(self.worker.scan(self.stop), 3)
+        self.assertEqual(remote.call_count, 3)
+        self.assertEqual(local.call_count, 2)
+        self.assertEqual(self.worker.remote_retry_at, 0)
+        self.assertEqual([p.with_suffix(".txt").read_text() for p in sources],
+                         ["Local transcript.\n", "Remote transcript.\n", "Local transcript.\n"])
+
+    def test_cancellation_never_starts_local_fallback(self):
+        source = self.audio()
+        self.config.update(backend="remote", fallback_to_local=True)
+        with patch("transcriber.remote_transcription.transcribe", side_effect=InterruptedError("stopped")):
+            with patch("transcriber.recognize_local") as local:
+                self.assertEqual(self.worker.scan(self.stop), 0)
+                local.assert_not_called()
+        self.assertFalse(source.with_suffix(".txt").exists())
+
+    def test_failed_remote_and_local_keep_audio_for_retry(self):
+        source = self.audio()
+        self.config.update(backend="remote", fallback_to_local=True)
+        with patch("transcriber.remote_transcription.transcribe", side_effect=RemoteError("offline")):
+            with patch("transcriber.recognize_local", side_effect=RuntimeError("local failed")):
+                self.assertEqual(self.worker.scan(self.stop), 0)
+        self.assertTrue(source.exists())
+        self.assertFalse(source.with_suffix(".txt").exists())
+        self.assertIn(str(source), self.worker.retry_after)
 
     def test_vocabulary_hints_are_passed_to_decoder_without_postprocessing(self):
         prompt = "Radio terminology: North Desk, Station One, copy that, radio check."

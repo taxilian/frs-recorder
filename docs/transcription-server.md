@@ -64,6 +64,9 @@ Use a native ARM terminal/Python on Apple Silicon, not Rosetta; setup reports
 that mismatch rather than silently choosing an Intel CPU backend.
 
 The server logs its selected backend/device/model, also exposed in `/health`.
+MLX imports, model loading, prompt checks, and inference run on one dedicated,
+persistent owner thread. HTTP request threads never execute Metal operations;
+this avoids MLX's thread-affine stream errors when handling multiple requests.
 Apple MLX/Metal needs a macOS version supported by the installed MLX package;
 large-v3 requires several GB of unified memory. `--model large-v3-turbo` is a
 smaller/faster option and is mapped to the correct MLX repository automatically.
@@ -130,11 +133,29 @@ In `/home/richard/frs-recorder/transcription.toml`:
 backend = "remote"
 server_url = "http://YOUR_SERVER_VPN_IP:8765"
 remote_timeout_seconds = 120
+remote_connect_timeout_seconds = 5
+fallback_to_local = true
 ```
 
-Leave `language`, `prompt`, and the other existing settings in place. The remote
-mode does not require a local Whisper binary/model; the existing `binary`/`model`
-paths are ignored until you choose `backend = "local"` again.
+Leave `language`, `prompt`, and the other existing settings in place. With
+`fallback_to_local = true`, the existing `binary`/`model` paths must refer to a
+working local Whisper installation; setup checks this before starting. The Pi
+tries remote for **every recording**, but immediately uses local Whisper for
+that recording if remote fails, times out, is busy, or returns an invalid result.
+The next recording always tries remote again: there is no remote cooldown or
+sticky local mode when fallback is enabled.
+
+The connection timeout is separate from the longer inference/response timeout,
+so an unreachable TCP endpoint does not get the full model-processing allowance.
+DNS resolution follows the OS resolver; the cancellable transport subprocess
+also imposes an overall deadline.
+
+For a remote-only client without local models, leave `fallback_to_local = false`
+(the neutral example's default). In that mode the local binary/model paths are
+ignored and failed uploads remain queued with a remote retry cooldown.
+If both remote and local recognition fail, the original stays queued. A deliberate
+Ctrl+C/cancellation never starts a local fallback. A successful local fallback is
+final for that clip; a later remote result does not overwrite it or repost Discord.
 
 Before starting/restarting the transcription worker:
 
@@ -161,9 +182,10 @@ because the model/backend changed.
 ## Disconnections, retries, and durability
 
 - Missing sibling `.txt` files are the Pi's persistent queue. MP3s remain local.
-- DNS failure, VPN loss, timeouts, server errors, and a busy GPU retain the
-  recording and retry. A server-wide cooldown avoids hammering every queued
-  file during one outage; retry delays honor `Retry-After`.
+- DNS failure, VPN loss, timeouts, server errors, and a busy GPU never discard
+  recordings. With local fallback enabled, try local for that clip and remote
+  again on the next clip. Remote-only mode uses a cooldown and honors
+  `Retry-After` before retrying.
 - There is deliberately one inference slot, avoiding accidental GPU OOM from
   simultaneous uploads. A busy server returns HTTP 503 with `Retry-After: 2`.
 - The request ID is a SHA-256 identity of the audio checksum, language, prompt,

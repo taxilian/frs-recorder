@@ -5,6 +5,8 @@ import sys
 import tempfile
 import types
 import unittest
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock, patch
 
 import server_runtime
@@ -90,6 +92,8 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(package.WhisperModel.call_args.kwargs["compute_type"], "int8")
 
     def test_mlx_uses_metal_caches_model_and_does_not_pass_unsupported_beam_size(self):
+        owner_calls = []
+        callers = []
         mx = types.ModuleType("mlx.core")
         mx.gpu, mx.float16 = "gpu", "float16"
         mx.set_default_device = MagicMock()
@@ -98,29 +102,51 @@ class EngineTests(unittest.TestCase):
         mlx = types.ModuleType("mlx")
         mlx.core = mx
         package = types.ModuleType("mlx_whisper")
-        package.transcribe = MagicMock(return_value={"text": "Copy that.", "language": "en"})
+        def infer(*args, **kwargs):
+            owner_calls.append(threading.get_ident())
+            return {"text": "Copy that.", "language": "en"}
+        package.transcribe = MagicMock(side_effect=infer)
         model = types.SimpleNamespace(
             dims=types.SimpleNamespace(n_text_ctx=448), is_multilingual=True,
             num_languages=100, parameters=lambda: {"weights": "test"})
-        holder = types.SimpleNamespace(get_model=MagicMock(return_value=model))
+        def load(*args):
+            owner_calls.append(threading.get_ident())
+            return model
+        holder = types.SimpleNamespace(get_model=MagicMock(side_effect=load))
         transcribe_module = types.ModuleType("mlx_whisper.transcribe")
         transcribe_module.ModelHolder = holder
         tokenizer = types.ModuleType("mlx_whisper.tokenizer")
-        tokenizer.get_tokenizer = MagicMock(return_value=types.SimpleNamespace(encode=lambda text: [1, 2, 3]))
+        def get_tokenizer(*args, **kwargs):
+            owner_calls.append(threading.get_ident())
+            return types.SimpleNamespace(encode=lambda text: [1, 2, 3])
+        tokenizer.get_tokenizer = MagicMock(side_effect=get_tokenizer)
         modules = {"mlx": mlx, "mlx.core": mx, "mlx_whisper": package,
                    "mlx_whisper.transcribe": transcribe_module,
                    "mlx_whisper.tokenizer": tokenizer}
         with patch.dict(sys.modules, modules), patch("transcription_server.apple_silicon", return_value=True):
             with patch.dict("os.environ", {}, clear=False), patch("transcription_server.decode_mp3", return_value="samples"):
                 engine = MlxWhisperEngine("large-v3", Path("/tmp/opencode/models"))
-                self.assertEqual(engine.prompt_info("en", "Example vocabulary")["tokens"], 3)
-                for _ in range(2):
-                    self.assertEqual(engine.transcribe(b"audio", "en", "Example vocabulary"), ("Copy that.", "en"))
+                try:
+                    self.assertEqual(engine.prompt_info("en", "Example vocabulary")["tokens"], 3)
+                    def request():
+                        callers.append(threading.get_ident())
+                        return engine.transcribe(b"audio", "en", "Example vocabulary")
+                    # Emulate separate HTTP request threads; GPU work must still
+                    # run on the SAME thread which originally loaded the model.
+                    with ThreadPoolExecutor(max_workers=2) as requests:
+                        results = [future.result() for future in
+                                   [requests.submit(request), requests.submit(request)]]
+                    self.assertEqual(results, [("Copy that.", "en")] * 2)
+                finally:
+                    engine.close()
         holder.get_model.assert_called_once()
         self.assertEqual((engine.backend, engine.device), ("mlx", "metal"))
         self.assertEqual(package.transcribe.call_args.kwargs["initial_prompt"], "Example vocabulary")
         self.assertNotIn("beam_size", package.transcribe.call_args.kwargs)
         self.assertEqual(package.transcribe.call_args.kwargs["temperature"], 0)
+        self.assertEqual(len(set(owner_calls)), 1)
+        self.assertNotIn(threading.get_ident(), owner_calls)
+        self.assertTrue(set(owner_calls).isdisjoint(callers))
 
     def test_faster_whisper_selects_cuda_or_cpu_and_matching_compute_type(self):
         for count, device, compute in ((1, "cuda", "float16"), (0, "cpu", "int8")):

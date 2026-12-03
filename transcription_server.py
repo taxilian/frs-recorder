@@ -13,6 +13,7 @@ import signal
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from transcription_protocol import MAX_REQUEST_BYTES, VERSION, parse_request, validate_options, validate_response
 from server_runtime import apple_silicon, select_backend
@@ -129,6 +130,17 @@ def mlx_model_name(model):
 
 class MlxWhisperEngine:
     def __init__(self, model, download_root):
+        # MLX streams/compiled kernels have thread affinity. Model creation,
+        # tokenization and all inference must share one persistent owner thread,
+        # NOT the short-lived ThreadingHTTPServer request threads.
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mlx-owner")
+        try:
+            self.executor.submit(self._load, model, download_root).result()
+        except BaseException:
+            self.executor.shutdown(wait=True)
+            raise
+
+    def _load(self, model, download_root):
         if not apple_silicon():
             raise ValueError("MLX requires native Apple Silicon macOS")
         os.environ.setdefault("HF_HUB_CACHE", str(download_root / "huggingface"))
@@ -150,6 +162,9 @@ class MlxWhisperEngine:
         LOG.info("MLX uses greedy decoding; beam_size is not passed (unsupported by mlx-whisper)")
 
     def prompt_info(self, language, prompt):
+        return self.executor.submit(self._prompt_info, language, prompt).result()
+
+    def _prompt_info(self, language, prompt):
         validate_options(language, prompt)
         tokenizer = self.get_tokenizer(
             self.model.is_multilingual, num_languages=self.model.num_languages,
@@ -160,8 +175,9 @@ class MlxWhisperEngine:
         return {"tokens": tokens, "limit": limit, "within_budget": tokens <= limit}
 
     def transcribe(self, audio, language, prompt):
-        # Set the device in the worker thread too; don't rely on thread-local
-        # defaults from startup. One Service lock protects the cached model.
+        return self.executor.submit(self._transcribe, audio, language, prompt).result()
+
+    def _transcribe(self, audio, language, prompt):
         self.mx.set_default_device(self.mx.gpu)
         result = self.transcriber(
             decode_mp3(audio), path_or_hf_repo=self.name,
@@ -170,6 +186,9 @@ class MlxWhisperEngine:
             temperature=0.0, fp16=True, verbose=None,
         )
         return result["text"], result["language"]
+
+    def close(self):
+        self.executor.shutdown(wait=True)
 
 
 def create_engine(args):
@@ -197,8 +216,6 @@ class Service:
 
     def process(self, value):
         audio, language, prompt, identity, sha = parse_request(value)
-        if not self.engine.prompt_info(language, prompt)["within_budget"]:
-            raise ValueError("Vocabulary prompt exceeds this model's token budget; shorten it or check /v1/check-prompt")
         cache_key = hashlib.sha256(json.dumps(
             [self.engine.identity, identity], sort_keys=True,
         ).encode()).hexdigest()
@@ -208,6 +225,8 @@ class Service:
         if not self.lock.acquire(blocking=False):
             raise Busy("Transcription server is busy; retry this recording")
         try:
+            if not self.engine.prompt_info(language, prompt)["within_budget"]:
+                raise ValueError("Vocabulary prompt exceeds this model's token budget; shorten it or check /v1/check-prompt")
             # Recheck after acquiring the lock; a preceding request may have
             # finished exactly between the first cache lookup and this acquire.
             if path.exists():
@@ -278,7 +297,12 @@ def handler_for(service):
                 if self.path.endswith("check-prompt"):
                     if not isinstance(value, dict):
                         raise ValueError("Expected a JSON object")
-                    result = service.engine.prompt_info(value.get("language"), value.get("prompt"))
+                    if not service.lock.acquire(blocking=False):
+                        raise Busy("Transcription server is busy; retry prompt check")
+                    try:
+                        result = service.engine.prompt_info(value.get("language"), value.get("prompt"))
+                    finally:
+                        service.lock.release()
                 else:
                     result = service.process(value)
                 self.reply(200, result)
@@ -332,6 +356,8 @@ def main():
         server.serve_forever()
     finally:
         server.server_close()
+        if hasattr(engine, "close"):
+            engine.close()
         for sig, handler in previous.items():
             signal.signal(sig, handler)
         LOG.info("Server stopped; completed results retained")

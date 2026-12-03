@@ -3,6 +3,9 @@ backend = "remote"
 recorder_config = "config.toml"
 server_url = "http://127.0.0.1:8765"
 remote_timeout_seconds = 120
+remote_connect_timeout_seconds = 5
+# Enable only after installing the local fallback binary/model configured below.
+fallback_to_local = false
 language = "en"
 # Sent to the model server with every request; no roster is built into the server.
 prompt = ""
@@ -10,6 +13,6 @@ threads = 2
 poll_seconds = 3
 retry_seconds = 60
 timeout_seconds = 1800
-# Used only if backend is changed to "local".
+# Used by backend=local, or by remote mode when fallback_to_local=true.
 binary = "bin/whisper-cli"
 model = "models/ggml-small.en.bin"

@@ -5,7 +5,7 @@ import socket
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from http.server import ThreadingHTTPServer
 
 import remote_transcription
@@ -199,6 +199,29 @@ class RemoteWorkerTests(ServerFixture):
         self.assertEqual(worker.scan(threading.Event()), 1)
         self.assertTrue(source.with_suffix(".txt").exists())
 
+    def test_real_connection_failure_falls_back_and_next_upload_uses_server(self):
+        config = self.config()
+        config["fallback_to_local"] = True
+        first = self.audio(config)
+        second = first.with_name("100001-20.mp3")
+        second.write_bytes(b"next recording")
+        worker = transcriber.Transcriber(config)
+        working = config["server_url"]
+        config["server_url"] = "http://127.0.0.1:1"
+
+        def local(source, settings, stop):
+            # The server becomes reachable before the next queued recording.
+            config["server_url"] = working
+            return "Local fallback."
+
+        with patch("transcriber.recognize_local", side_effect=local) as fallback:
+            self.assertEqual(worker.scan(threading.Event()), 2)
+        fallback.assert_called_once()
+        self.assertEqual(first.with_suffix(".txt").read_text(), "Local fallback.\n")
+        self.assertEqual(second.with_suffix(".txt").read_text(),
+                         "Station One, this is Station Two. Copy that.\n")
+        self.assertEqual(self.engine.calls, 1)
+
     def test_cancellation_stops_transport_without_publishing_a_transcript(self):
         config = self.config()
         config["remote_timeout_seconds"] = 30
@@ -221,6 +244,30 @@ class RemoteWorkerTests(ServerFixture):
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_connect_timeout_is_separate_from_inference_timeout(self):
+        response = MagicMock()
+        response.status = 200
+        response.read.return_value = b'{"status":"ready"}'
+        with patch("remote_transcription.http.client.HTTPConnection") as connection:
+            connection.return_value.getresponse.return_value = response
+            result = remote_transcription.http_json(
+                "http://127.0.0.1:8765/health", timeout=120, connect_timeout=5)
+        connection.assert_called_once_with("127.0.0.1", 8765, timeout=5)
+        connection.return_value.sock.settimeout.assert_called_once_with(120)
+        connection.return_value.close.assert_called_once()
+        self.assertEqual(result["status"], "ready")
+
+    def test_redirects_are_not_followed_with_private_audio(self):
+        response = MagicMock()
+        response.status = 302
+        response.read.return_value = b'{}'
+        response.getheader.return_value = ""
+        with patch("remote_transcription.http.client.HTTPConnection") as connection:
+            connection.return_value.getresponse.return_value = response
+            with self.assertRaises(remote_transcription.RemoteError):
+                remote_transcription.http_json("http://127.0.0.1:8765/v1/transcribe", {"audio": "private"})
+        connection.return_value.request.assert_called_once()
+
     def test_invalid_audio_and_options_are_rejected(self):
         value = make_request(b"audio", "en", "hello")
         for update in ({"audio_base64": "invalid!"},
